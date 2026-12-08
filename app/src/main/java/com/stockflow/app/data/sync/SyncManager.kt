@@ -1,10 +1,18 @@
 package com.stockflow.app.data.sync
 
+import com.stockflow.app.data.local.DiscrepancyEntity
 import com.stockflow.app.data.local.StockDao
+import com.stockflow.app.data.local.StockMovementEntity
 import com.stockflow.app.data.remote.CategoryDto
+import com.stockflow.app.data.remote.CountDto
+import com.stockflow.app.data.remote.DeviceDto
 import com.stockflow.app.data.remote.MovementDto
 import com.stockflow.app.data.remote.ProductDto
 import com.stockflow.app.data.remote.StockApi
+import com.stockflow.app.domain.MovementKind
+import com.stockflow.app.domain.MovementType
+import com.stockflow.app.domain.StockMode
+import com.stockflow.app.domain.StockRuleViolation
 import com.stockflow.app.domain.SyncState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,6 +36,8 @@ enum class SyncOutcome { SUCCESS, RETRY, FAILED }
 class SyncManager(
     private val dao: StockDao,
     private val api: StockApi,
+    private val deviceId: String = "test-device",
+    private val deviceName: String = "Cihaz",
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val mutex = Mutex()
@@ -60,7 +70,8 @@ class SyncManager(
 
             for (product in dao.pendingProducts()) {
                 try {
-                    val result = api.putProduct(product.id, ProductDto(product.name, product.categoryId, product.updatedAt))
+                    val result = api.putProduct(product.id, ProductDto(product.name, product.categoryId,
+                        product.updatedAt, product.offlineHours, product.maxOutPerHour, product.reservePct))
                     dao.markProductSynced(product.id, product.updatedAt, result.serverStock)
                 } catch (e: HttpException) {
                     if (e.code() >= 500) throw e
@@ -75,9 +86,13 @@ class SyncManager(
             for (movement in dao.sendableMovements()) {
                 try {
                     val result = api.postMovement(MovementDto(movement.id, movement.productId,
-                        movement.type.name, movement.quantity, movement.note, movement.createdAt))
+                        movement.type.name, movement.quantity, movement.note, movement.createdAt,
+                        deviceId, movement.kind.name))
                     if (result.status == "ACCEPTED") {
                         dao.markMovementResult(movement.id, SyncState.SYNCED, null)
+                        sent++
+                    } else if (result.status == "DISCREPANCY") {
+                        dao.markMovementResult(movement.id, SyncState.DISCREPANCY, result.reason)
                         sent++
                     } else {
                         dao.markMovementResult(movement.id, SyncState.REJECTED, result.reason ?: "Sunucu reddetti.")
@@ -99,6 +114,18 @@ class SyncManager(
                     }
                 }
             }
+
+            // Last: get this phone's quotas for the time it may be offline, and the open discrepancies.
+            // Movements went first, so the quota handed out already counts them.
+            val now = clock()
+            for (state in api.refresh(deviceId, DeviceDto(deviceName))) {
+                dao.applyServerState(state.productId, state.serverStock, StockMode.valueOf(state.mode),
+                    state.quota, state.quotaExpiresIn?.let { now + it }, state.threshold, now)
+            }
+            val open = api.openDiscrepancies().map {
+                DiscrepancyEntity(it.id, it.productId, it.movementId, it.shortage, it.createdAt)
+            }
+            dao.replaceDiscrepancies(open)
 
             val stillPending = dao.pendingCategoryCount() + dao.pendingProductCount() + dao.pendingMovementCount()
             val summary = buildString {
@@ -128,5 +155,27 @@ class SyncManager(
                 message = "Sunucu hata verdi (HTTP ${e.code()}). Yeniden denenecek.")
             SyncOutcome.RETRY
         }
+    }
+
+    /**
+     * Sends a shelf count. Needs a connection: the count must meet the server's current number.
+     * The server's correction is stored here too, so the history shows it.
+     */
+    suspend fun count(productId: String, counted: Long) {
+        if (counted !in 0..1_000_000_000L) throw StockRuleViolation("Sayım 0 veya daha büyük bir tam sayı olmalı.")
+        val result = try {
+            api.count(productId, CountDto(counted))
+        } catch (e: IOException) {
+            throw StockRuleViolation("Sayım için sunucuya bağlanmak gerekiyor.")
+        } catch (e: HttpException) {
+            throw StockRuleViolation(StockApi.errorDetail(e) ?: "Sayım kaydedilemedi (HTTP ${e.code()}).")
+        }
+        if (result.movementId != null && result.type != null) {
+            dao.insertMovementIfAbsent(StockMovementEntity(result.movementId, productId,
+                MovementType.valueOf(result.type), kotlin.math.abs(result.delta), "Sayım düzeltmesi",
+                clock(), SyncState.SYNCED, null, MovementKind.COUNT))
+        }
+        dao.updateServerStock(productId, result.serverStock)
+        dao.clearDiscrepancies(productId)
     }
 }

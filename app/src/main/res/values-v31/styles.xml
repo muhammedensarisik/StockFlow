@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.StockFlow" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#14171B</item>
+        <item name="android:windowSplashScreenBackground">#14171B</item>
+        <item name="android:statusBarColor">#14171B</item>
+        <item name="android:navigationBarColor">#1F242A</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:colorAccent">#FF8A3D</item>
+    </style>
+</resources>

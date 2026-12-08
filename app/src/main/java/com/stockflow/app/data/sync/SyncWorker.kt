@@ -27,10 +27,13 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
 interface SyncTrigger {
     val status: StateFlow<SyncStatus>
     fun request()
+    suspend fun count(productId: String, counted: Long)
 }
 
 class SyncScheduler(private val context: Context, private val syncManager: SyncManager) : SyncTrigger {
     override val status: StateFlow<SyncStatus> = syncManager.status
+
+    override suspend fun count(productId: String, counted: Long) = syncManager.count(productId, counted)
 
     override fun request() {
         syncManager.onQueued()

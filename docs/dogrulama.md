@@ -1,4 +1,29 @@
-# Doğrulama durumu — 1 Kasım 2026
+# Doğrulama durumu — 8 Aralık 2026
+
+## 8 Aralık: çatışma çözümü ve yeni arayüz
+
+- **Sunucu, `pytest`: 22 test, 0 başarısız.** Hem SQLite'ta hem PostgreSQL 17'de (`TEST_DATABASE_URL`). Eski 10 teste ek olarak:
+  - kota dağıtımı
+  - kota içindeki satışın reddedilmemesi
+  - kotasız cihazın ayrılmış stoğu alamaması
+  - kota süresinin dolması (zaman `app.main.now` ile ilerletilir)
+  - eşiğin üstüne çıkınca kotanın bırakılması
+  - fiziksel çıkışta uyuşmazlık, ve tekrar gelen isteğin ikinci uyuşmazlık açmaması
+  - başka cihazların kotasının korunması
+  - sayım düzeltmesi ve sayımın stokla eşleşmesi
+  - **5 cihaz, 400 adımlı rastgele simülasyon:** geçerli kota içindeki satış hiç reddedilmedi; her adımda `0 ≤ quota_total ≤ stock`.
+- **Android, `:app:testDebugUnitTest`: 24 test, 0 başarısız.** `SyncManagerTest` 8 teste çıktı: kota alma ve çevrimdışı kota sınırı, `DISCREPANCY` durumu ve uyuşmazlık listesi, sayım düzeltmesi.
+- **`:app:assembleDebug`** tamamlandı. Room şeması v3'e otomatik geçişle yükseldi (`app/schemas/.../3.json`). Emülatörde v2 verisi olan uygulamanın üzerine kurulumda eski kayıtlar korundu.
+- **Emülatör (`Medium_Phone`) + PostgreSQL uçtan uca** (ekran görüntüleri `docs/ekran/`):
+  1. Giriş 30; 3 aktif cihaz, eşik 60. Telefona kota 8, rezerv 6 verildi.
+  2. Çevrimdışı: satış 6 kabul edildi. Satış 5 telefonda engellendi (`Kotanız yetmez (kalan 2)`). Fiziksel çıkış 9 kaydedildi.
+  3. İkinci cihaz (API) serbest stoktan 8+8+6 sattı. Telefonun kotasına giren 1 adet `REJECTED` oldu.
+  4. İnternet açıldı: satış 6 `ACCEPTED`. Fiziksel 9 → `DISCREPANCY`, "Kayıtlarda 7 adet eksik", stok 0.
+  5. Sayım 3: stok 3, `COUNT` +3 hareketi, uyuşmazlık `RESOLVED`.
+- Geliştirme veritabanları (yerel PostgreSQL `stockflow` ve `server/stockflow.db`) yeni şema için sıfırlandı.
+- **Henüz:** `lintDebug` ve fiziksel telefon denemesi yapılmadı.
+
+# Önceki doğrulamalar
 
 ## 1 Kasım ekleri
 

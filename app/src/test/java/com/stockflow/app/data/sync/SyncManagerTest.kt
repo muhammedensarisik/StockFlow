@@ -6,7 +6,10 @@ import androidx.test.core.app.ApplicationProvider
 import com.stockflow.app.data.StockRepository
 import com.stockflow.app.data.local.StockFlowDatabase
 import com.stockflow.app.data.remote.StockApi
+import com.stockflow.app.domain.MovementKind
 import com.stockflow.app.domain.MovementType
+import com.stockflow.app.domain.StockMode
+import com.stockflow.app.domain.StockRuleViolation
 import com.stockflow.app.domain.SyncState
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -15,6 +18,8 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -47,6 +52,12 @@ class SyncManagerTest {
     private fun json(body: String, code: Int = 200) =
         MockResponse().setResponseCode(code).setHeader("Content-Type", "application/json").setBody(body)
 
+    // Every successful sync ends with the quota refresh and the discrepancy list.
+    private fun enqueueRefresh(states: String = "[]", discrepancies: String = "[]") {
+        server.enqueue(json(states))
+        server.enqueue(json(discrepancies))
+    }
+
     private suspend fun productWithOneEntry(): Pair<String, String> {
         val productId = repository.saveProduct(null, "Vida", null)
         val movementId = repository.recordMovement(productId, MovementType.IN, 5, "", "m-1")
@@ -58,6 +69,7 @@ class SyncManagerTest {
         repository.recordMovement(productId, MovementType.IN, 10, "", "m-1")
         server.enqueue(json("""{"id":"$productId","server_stock":0}"""))
         server.enqueue(json("""{"id":"m-1","status":"ACCEPTED","reason":null,"server_stock":10}"""))
+        enqueueRefresh()
 
         assertEquals(SyncOutcome.SUCCESS, sync.syncOnce())
 
@@ -81,6 +93,7 @@ class SyncManagerTest {
         server.enqueue(json("""{"id":"m-in","status":"ACCEPTED","server_stock":10}"""))
         // Another device sold first, so the server cannot accept this exit.
         server.enqueue(json("""{"id":"m-out","status":"REJECTED","reason":"Sunucuda yetersiz stok.","server_stock":2}"""))
+        enqueueRefresh()
 
         sync.syncOnce()
 
@@ -108,12 +121,13 @@ class SyncManagerTest {
         // The server received the movement but the connection dropped before the answer.
         server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
         server.enqueue(json("""{"id":"m-1","status":"ACCEPTED","server_stock":10,"replayed":true}"""))
+        enqueueRefresh()
 
         // OkHttp silently resends the POST on a new connection. This is exactly the duplicate the
         // server's idempotency (same ID -> stored result) must absorb.
         assertEquals(SyncOutcome.SUCCESS, sync.syncOnce())
 
-        assertEquals(3, server.requestCount)
+        assertEquals(5, server.requestCount)
         server.takeRequest() // product
         val first = server.takeRequest().body.readUtf8()
         val resent = server.takeRequest().body.readUtf8()
@@ -125,5 +139,64 @@ class SyncManagerTest {
         val productId = repository.saveProduct(null, "Vida", null)
         database.stockDao().markProductSynced(productId, updatedAt = -1, serverStock = 0)
         assertEquals(1, database.stockDao().pendingProducts().size)
+    }
+
+    @Test fun `refresh stores the quota and the phone then enforces it offline`() = runBlocking {
+        val productId = repository.saveProduct(null, "Vida", null)
+        repository.recordMovement(productId, MovementType.IN, 10, "", "m-in")
+        server.enqueue(json("""{"id":"$productId","server_stock":0}"""))
+        server.enqueue(json("""{"id":"m-in","status":"ACCEPTED","server_stock":10}"""))
+        enqueueRefresh("""[{"product_id":"$productId","server_stock":10,"mode":"QUOTA","threshold":40,
+            "active_devices":2,"quota":4,"quota_expires_in":7200000,"offline_hours":2}]""")
+        sync.syncOnce()
+
+        val refresh = server.run { takeRequest(); takeRequest(); takeRequest() }
+        assertEquals("/devices/test-device/refresh", refresh.path)
+        val product = repository.products.first().single()
+        assertEquals(StockMode.QUOTA, product.mode)
+        assertEquals(4L, product.quota)
+
+        // Offline now: 3 of the 4 are sold, then 2 more would go over the quota.
+        repository.recordMovement(productId, MovementType.OUT, 3, "")
+        val error = assertThrows(StockRuleViolation::class.java) {
+            runBlocking { repository.recordMovement(productId, MovementType.OUT, 2, "") }
+        }
+        assertTrue(error.message!!.contains("kalan 1"))
+        // Goods that already left the shelf are always recorded.
+        repository.recordMovement(productId, MovementType.OUT, 2, "", kind = MovementKind.PHYSICAL)
+        assertEquals(5L, repository.products.first().single().quotaUsed)
+    }
+
+    @Test fun `physical exit with a shortage becomes DISCREPANCY and the list is stored`() = runBlocking {
+        val productId = repository.saveProduct(null, "Vida", null)
+        repository.recordMovement(productId, MovementType.OUT, 3, "", "m-p", MovementKind.PHYSICAL)
+        server.enqueue(json("""{"id":"$productId","server_stock":0}"""))
+        server.enqueue(json("""{"id":"m-p","status":"DISCREPANCY","reason":"Kayıtlarda 3 adet eksik.","server_stock":0}"""))
+        enqueueRefresh(discrepancies = """[{"id":"d1","product_id":"$productId","movement_id":"m-p",
+            "shortage":3,"status":"OPEN","created_at":1,"counted":null}]""")
+
+        assertEquals(SyncOutcome.SUCCESS, sync.syncOnce())
+
+        assertEquals(SyncState.DISCREPANCY, repository.movements.first().single().syncState)
+        assertEquals(1L, repository.products.first().single().openDiscrepancies)
+        server.run { takeRequest() }
+        assertTrue(server.takeRequest().body.readUtf8().contains("\"kind\":\"PHYSICAL\""))
+    }
+
+    @Test fun `count stores the correction and clears discrepancies`() = runBlocking {
+        val productId = repository.saveProduct(null, "Vida", null)
+        database.stockDao().replaceDiscrepancies(listOf(
+            com.stockflow.app.data.local.DiscrepancyEntity("d1", productId, "m-p", 3, 1)))
+        server.enqueue(json("""{"product_id":"$productId","server_stock":2,"delta":2,"movement_id":"c1","type":"IN"}"""))
+
+        sync.count(productId, 2)
+
+        val correction = repository.movements.first().single()
+        assertEquals(MovementKind.COUNT, correction.kind)
+        assertEquals(2L, correction.quantity)
+        val product = repository.products.first().single()
+        assertEquals(2L, product.serverStock)
+        assertEquals(0L, product.openDiscrepancies)
+        assertNull(repository.discrepancies.first().firstOrNull())
     }
 }
